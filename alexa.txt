@@ -1,0 +1,74 @@
+alexacostin
+123456789
+
+john_smith
+000000
+
+admin
+change-me-admin
+
+RabbitMQ
+sync
+change-me-sync
+
+http://localhost
+
+sync.device-service.users
+sync.monitoring-service.devices
+
+--2 queues in sync broker
+
+
+docker exec -it ems-device-db psql -U postgres -d device_db -c "SELECT id, name, max_consumption FROM devices;"
+
+                  id                  |          name           | max_consumption 
+--------------------------------------+-------------------------+-----------------
+ 0e6ba32a-7355-4d95-8834-2e1374f7ebf1 | Smart Thermostat        |            0.03
+ bd6f2ad9-036c-46b0-97aa-091ac7dfdccd | Home Office Workstation |            0.45 -- not simulated
+ 72e64e99-dc81-4afc-9674-1d0fe5a2eae9 | Washing Machine         |             2.1
+ 58765a52-9482-4656-a1e8-30672f420497 | Smart Refrigerator      |            0.15
+ 9bc700cd-2722-4f28-9a16-9ce489c6b74d | EV Home Charger         |             7.4
+ afa42475-58bd-47bb-90ff-00e8644aaa49 | Heat Pump Water Heater  |             1.5 -- not simulated
+
+
+MOnitoringConsumer
+docker compose logs -f monitoring-service
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+http://localhost:80/login
+
+
+Authentification Security Check + Traefik
+200 OK
+$response = Invoke-RestMethod -Uri "http://localhost/api/auth/login" -Method Post -ContentType "application/json" -Body '{"username":"admin","password":"change-me-admin"}'
+curl.exe -i -H "Authorization: Bearer $token" http://localhost/api/devices
+
+401 Unauthorized
+curl.exe http://localhost/api/devices
+
+Security
+Postman: 
+GET http://localhost/api/users
+POST http://localhost/api/auth/login
+{
+  "username": "admin",
+  "password": "change-me-admin"
+}
+

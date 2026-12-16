@@ -85,6 +85,14 @@ export const api = {
     unassign: (id) => request(`/api/devices/${id}/user`, { method: 'DELETE' }),
   },
 
+  support: {
+    /** Own conversation (client). */
+    myMessages: () => request('/api/support/messages'),
+    /** All conversations (administrator). */
+    conversations: () => request('/api/support/conversations'),
+    conversation: (userId) => request(`/api/support/conversations/${userId}/messages`),
+  },
+
   monitoring: {
     /** Hourly energy consumption (24 values, kWh) of one device for one day (yyyy-MM-dd) in the browser's time zone. */
     hourly: (deviceId, date) => {

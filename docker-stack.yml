@@ -1,0 +1,450 @@
+# Energy Management System - Assignment 3 (Web sockets and load balancing) - Docker Swarm stack
+#
+# Deploy:   ./deploy.sh            (builds the images, initialises Swarm if needed, runs `docker stack deploy`)
+# Remove:   docker stack rm ems
+#
+# `docker stack deploy` does not build images and does not read .env, which is why deploy.sh does both.
+# New in this assignment:
+#   * websocket-service (replicated)        real-time transport: overconsumption notifications + chat
+#   * customer-support-service (replicated) rule based + AI + administrator chat, support-db
+#   * load-balancer-service                 single consumer of the device data, consistent-hash routing
+#   * monitoring-service (replicated)       every replica reads its own ingest queue ingest.queue.<slot>
+# Compose-only keys (container_name, depends_on, restart) are not supported by Swarm, so services simply restart until
+# their dependencies are up (deploy.restart_policy).
+
+x-restart: &restart
+  condition: any
+  delay: 5s
+
+services:
+  # ---------------------------------------------------------------- reverse proxy (Swarm provider)
+  traefik:
+    image: traefik:v3.6
+    command:
+      - --providers.swarm=true
+      - --providers.swarm.exposedbydefault=false     # only services labelled traefik.enable=true are routed
+      - --providers.swarm.network=ems_edge
+      - --entrypoints.web.address=:80
+      - --api.dashboard=true
+      - --api.insecure=true                          # dashboard on :8080 inside the container (dev only)
+    ports:
+      - "${GATEWAY_PORT:-80}:80"                     # the ONLY entry point to the system (HTTP and WebSocket)
+      - "${TRAEFIK_DASHBOARD_PORT:-8090}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - edge
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+      placement:
+        constraints: [ node.role == manager ]        # the Swarm provider reads the Docker API of a manager
+
+  # ---------------------------------------------------------------- authentication microservice
+  auth-service:
+    image: ems/auth-service:latest
+    build: ./auth-service
+    environment:
+      DB_URL: jdbc:postgresql://auth-db:5432/${AUTH_DB_NAME}
+      DB_USER: ${AUTH_DB_USER}
+      DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      USER_SERVICE_URL: http://user-service:8080
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-60}
+    networks:
+      - edge
+      - auth_data
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        # forwardAuth middleware = the "Validation" box of the API gateway
+        - traefik.http.middlewares.ems-auth.forwardauth.address=http://auth-service:8080/api/auth/validate
+        - traefik.http.middlewares.ems-auth.forwardauth.authResponseHeaders=X-User-Id,X-User-Name,X-User-Role
+        # public routes only. /api/auth/validate and /internal are NOT routed (reachable only inside the network).
+        - traefik.http.routers.auth.rule=PathPrefix(`/api/auth/login`) || PathPrefix(`/api/auth/register`) || PathPrefix(`/api/auth/swagger-ui`) || PathPrefix(`/api/auth/v3/api-docs`)
+        - traefik.http.routers.auth.entrypoints=web
+        - traefik.http.routers.auth.priority=100
+        - traefik.http.routers.auth.service=auth
+        - traefik.http.services.auth.loadbalancer.server.port=8080
+
+  auth-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${AUTH_DB_NAME}
+      POSTGRES_USER: ${AUTH_DB_USER}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD}
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${AUTH_DB_USER} -d ${AUTH_DB_NAME}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - auth_data
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- user microservice
+  user-service:
+    image: ems/user-service:latest
+    build: ./user-service
+    environment:
+      DB_URL: jdbc:postgresql://user-db:5432/${USER_DB_NAME}
+      DB_USER: ${USER_DB_USER}
+      DB_PASSWORD: ${USER_DB_PASSWORD}
+      AUTH_SERVICE_URL: http://auth-service:8080
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SYNC_MQ_HOST: sync-broker
+      SYNC_MQ_PORT: 5672
+      SYNC_MQ_USER: ${SYNC_MQ_USER}
+      SYNC_MQ_PASSWORD: ${SYNC_MQ_PASSWORD}
+    networks:
+      - edge
+      - user_data
+      - sync_mq
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        - traefik.http.routers.user.rule=PathPrefix(`/api/users`)
+        - traefik.http.routers.user.entrypoints=web
+        - traefik.http.routers.user.middlewares=ems-auth@swarm
+        - traefik.http.routers.user.service=user
+        - traefik.http.routers.user-docs.rule=PathPrefix(`/api/users/swagger-ui`) || PathPrefix(`/api/users/v3/api-docs`)
+        - traefik.http.routers.user-docs.entrypoints=web
+        - traefik.http.routers.user-docs.priority=100
+        - traefik.http.routers.user-docs.service=user
+        - traefik.http.services.user.loadbalancer.server.port=8080
+
+  user-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${USER_DB_NAME}
+      POSTGRES_USER: ${USER_DB_USER}
+      POSTGRES_PASSWORD: ${USER_DB_PASSWORD}
+    volumes:
+      - user-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${USER_DB_USER} -d ${USER_DB_NAME}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - user_data
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- device microservice
+  device-service:
+    image: ems/device-service:latest
+    build: ./device-service
+    environment:
+      DB_URL: jdbc:postgresql://device-db:5432/${DEVICE_DB_NAME}
+      DB_USER: ${DEVICE_DB_USER}
+      DB_PASSWORD: ${DEVICE_DB_PASSWORD}
+      USER_SERVICE_URL: http://user-service:8080
+      SYNC_MQ_HOST: sync-broker
+      SYNC_MQ_PORT: 5672
+      SYNC_MQ_USER: ${SYNC_MQ_USER}
+      SYNC_MQ_PASSWORD: ${SYNC_MQ_PASSWORD}
+    networks:
+      - edge
+      - device_data
+      - sync_mq
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        - traefik.http.routers.device.rule=PathPrefix(`/api/devices`)
+        - traefik.http.routers.device.entrypoints=web
+        - traefik.http.routers.device.middlewares=ems-auth@swarm
+        - traefik.http.routers.device.service=device
+        - traefik.http.routers.device-docs.rule=PathPrefix(`/api/devices/swagger-ui`) || PathPrefix(`/api/devices/v3/api-docs`)
+        - traefik.http.routers.device-docs.entrypoints=web
+        - traefik.http.routers.device-docs.priority=100
+        - traefik.http.routers.device-docs.service=device
+        - traefik.http.services.device.loadbalancer.server.port=8080
+
+  device-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${DEVICE_DB_NAME}
+      POSTGRES_USER: ${DEVICE_DB_USER}
+      POSTGRES_PASSWORD: ${DEVICE_DB_PASSWORD}
+    volumes:
+      - device-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${DEVICE_DB_USER} -d ${DEVICE_DB_NAME}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - device_data
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- monitoring microservice (REPLICATED, load balanced)
+  # N replicas share the Monitoring Database. Replica k (REPLICA_ID = Swarm task slot) consumes ONLY ingest.queue.k,
+  # which the Load Balancing Service fills. It also publishes the overconsumption notifications.
+  monitoring-service:
+    image: ems/monitoring-service:latest
+    build: ./monitoring-service
+    environment:
+      DB_URL: jdbc:postgresql://monitoring-db:5432/${MONITORING_DB_NAME}
+      DB_USER: ${MONITORING_DB_USER}
+      DB_PASSWORD: ${MONITORING_DB_PASSWORD}
+      REPLICA_ID: "{{.Task.Slot}}"                   # Swarm template: 1..N, stable across task restarts
+      SYNC_MQ_HOST: sync-broker
+      SYNC_MQ_PORT: 5672
+      SYNC_MQ_USER: ${SYNC_MQ_USER}
+      SYNC_MQ_PASSWORD: ${SYNC_MQ_PASSWORD}
+      DATA_MQ_HOST: data-broker
+      DATA_MQ_PORT: 5672
+      DATA_MQ_USER: ${DATA_MQ_USER}
+      DATA_MQ_PASSWORD: ${DATA_MQ_PASSWORD}
+    networks:
+      - edge
+      - monitoring_data
+      - sync_mq
+      - data_mq
+    deploy:
+      replicas: ${MONITORING_REPLICAS:-2}            # must equal MONITORING_REPLICAS of the load balancer (same variable)
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        - traefik.http.routers.monitoring.rule=PathPrefix(`/api/monitoring`)
+        - traefik.http.routers.monitoring.entrypoints=web
+        - traefik.http.routers.monitoring.middlewares=ems-auth@swarm
+        - traefik.http.routers.monitoring.service=monitoring
+        - traefik.http.routers.monitoring-docs.rule=PathPrefix(`/api/monitoring/swagger-ui`) || PathPrefix(`/api/monitoring/v3/api-docs`)
+        - traefik.http.routers.monitoring-docs.entrypoints=web
+        - traefik.http.routers.monitoring-docs.priority=100
+        - traefik.http.routers.monitoring-docs.service=monitoring
+        - traefik.http.services.monitoring.loadbalancer.server.port=8080
+
+  monitoring-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${MONITORING_DB_NAME}
+      POSTGRES_USER: ${MONITORING_DB_USER}
+      POSTGRES_PASSWORD: ${MONITORING_DB_PASSWORD}
+    volumes:
+      - monitoring-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${MONITORING_DB_USER} -d ${MONITORING_DB_NAME}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - monitoring_data
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- Load Balancing Service (Assignment 3)
+  # The ONLY consumer of the queue "device-measurements". Consistent hashing on device_id -> ingest.queue.1..N.
+  load-balancer-service:
+    image: ems/load-balancer-service:latest
+    build: ./load-balancer-service
+    environment:
+      DATA_MQ_HOST: data-broker
+      DATA_MQ_PORT: 5672
+      DATA_MQ_USER: ${DATA_MQ_USER}
+      DATA_MQ_PASSWORD: ${DATA_MQ_PASSWORD}
+      MONITORING_REPLICAS: ${MONITORING_REPLICAS:-2}
+      LB_WEIGHTS: ${LB_WEIGHTS:-}
+    networks:
+      - data_mq
+    deploy:
+      replicas: 1                                    # a single consumer keeps the device data in order
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- WebSocket microservice (REPLICATED)
+  # Browsers connect to ws://<host>/ws through Traefik; any replica may serve any user (see README).
+  websocket-service:
+    image: ems/websocket-service:latest
+    build: ./websocket-service
+    environment:
+      AUTH_SERVICE_URL: http://auth-service:8080
+      SYNC_MQ_HOST: sync-broker
+      SYNC_MQ_PORT: 5672
+      SYNC_MQ_USER: ${SYNC_MQ_USER}
+      SYNC_MQ_PASSWORD: ${SYNC_MQ_PASSWORD}
+      WS_ALLOWED_ORIGINS: ${WS_ALLOWED_ORIGINS:-*}
+    networks:
+      - edge
+      - sync_mq
+    deploy:
+      replicas: ${WEBSOCKET_REPLICAS:-2}
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        # No forwardAuth here: a browser cannot add an Authorization header to a WebSocket handshake. The service
+        # authenticates every connection itself (first frame = JWT, validated against the Authorization Service).
+        - traefik.http.routers.ws.rule=Path(`/ws`)
+        - traefik.http.routers.ws.entrypoints=web
+        - traefik.http.routers.ws.priority=100
+        - traefik.http.routers.ws.service=ws
+        - traefik.http.services.ws.loadbalancer.server.port=8080
+
+  # ---------------------------------------------------------------- Customer Support microservice (REPLICATED)
+  customer-support-service:
+    image: ems/customer-support-service:latest
+    build: ./customer-support-service
+    environment:
+      DB_URL: jdbc:postgresql://support-db:5432/${SUPPORT_DB_NAME}
+      DB_USER: ${SUPPORT_DB_USER}
+      DB_PASSWORD: ${SUPPORT_DB_PASSWORD}
+      SYNC_MQ_HOST: sync-broker
+      SYNC_MQ_PORT: 5672
+      SYNC_MQ_USER: ${SYNC_MQ_USER}
+      SYNC_MQ_PASSWORD: ${SYNC_MQ_PASSWORD}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+    networks:
+      - edge
+      - support_data
+      - sync_mq
+    deploy:
+      replicas: ${SUPPORT_REPLICAS:-2}
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        - traefik.http.routers.support.rule=PathPrefix(`/api/support`)
+        - traefik.http.routers.support.entrypoints=web
+        - traefik.http.routers.support.middlewares=ems-auth@swarm
+        - traefik.http.routers.support.service=support
+        - traefik.http.routers.support-docs.rule=PathPrefix(`/api/support/swagger-ui`) || PathPrefix(`/api/support/v3/api-docs`)
+        - traefik.http.routers.support-docs.entrypoints=web
+        - traefik.http.routers.support-docs.priority=100
+        - traefik.http.routers.support-docs.service=support
+        - traefik.http.services.support.loadbalancer.server.port=8080
+
+  support-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${SUPPORT_DB_NAME}
+      POSTGRES_USER: ${SUPPORT_DB_USER}
+      POSTGRES_PASSWORD: ${SUPPORT_DB_PASSWORD}
+    volumes:
+      - support-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${SUPPORT_DB_USER} -d ${SUPPORT_DB_NAME}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - support_data
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- message brokers
+  # Synchronization Broker: user/device events, overconsumption notifications and chat events (topic exchange "sync.events").
+  sync-broker:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${SYNC_MQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${SYNC_MQ_PASSWORD}
+    ports:
+      - "${SYNC_MQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - sync-broker-data:/var/lib/rabbitmq
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      interval: 15s
+      timeout: 15s
+      retries: 6
+      start_period: 90s
+    networks:
+      - sync_mq
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # Data Collection Broker: "device-measurements" (written by the simulator, read by the load balancer only)
+  # and ingest.queue.1..N (written by the load balancer, one per monitoring replica).
+  data-broker:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${DATA_MQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${DATA_MQ_PASSWORD}
+    ports:
+      - "${DATA_MQ_PORT:-5672}:5672"
+      - "${DATA_MQ_MANAGEMENT_PORT:-15673}:15672"
+    volumes:
+      - data-broker-data:/var/lib/rabbitmq
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      interval: 15s
+      timeout: 15s
+      retries: 6
+      start_period: 90s
+    networks:
+      - data_mq
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+
+  # ---------------------------------------------------------------- web client
+  frontend:
+    image: ems/frontend:latest
+    build: ./frontend
+    networks:
+      - edge
+    deploy:
+      replicas: 1
+      restart_policy: *restart
+      labels:
+        - traefik.enable=true
+        - traefik.http.routers.frontend.rule=PathPrefix(`/`)
+        - traefik.http.routers.frontend.entrypoints=web
+        - traefik.http.routers.frontend.priority=1      # lowest: every /api/** and /ws router wins over it
+        - traefik.http.routers.frontend.service=frontend
+        - traefik.http.services.frontend.loadbalancer.server.port=80
+
+volumes:
+  auth-db-data:
+  user-db-data:
+  device-db-data:
+  monitoring-db-data:
+  support-db-data:
+  sync-broker-data:
+  data-broker-data:
+
+networks:
+  edge: # proxy <-> services (and service <-> service)
+    name: ems_edge
+    driver: overlay
+  auth_data:
+    name: ems_auth_data
+    driver: overlay
+  user_data:
+    name: ems_user_data
+    driver: overlay
+  device_data:
+    name: ems_device_data
+    driver: overlay
+  monitoring_data: # monitoring replicas <-> monitoring-db only
+    name: ems_monitoring_data
+    driver: overlay
+  support_data: # customer-support replicas <-> support-db only
+    name: ems_support_data
+    driver: overlay
+  sync_mq: # Synchronization Broker <-> user / device / monitoring / websocket / customer-support services
+    name: ems_sync_mq
+    driver: overlay
+  data_mq: # Data Collection Broker <-> load balancer / monitoring replicas
+    name: ems_data_mq
+    driver: overlay

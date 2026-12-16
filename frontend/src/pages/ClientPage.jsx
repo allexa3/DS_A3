@@ -4,6 +4,7 @@ import { useAuth } from '../auth.jsx';
 import Shell from '../components/Shell.jsx';
 import ConsumptionChart from '../components/ConsumptionChart.jsx';
 import { Alert, Field, LoadBar } from '../components/ui.jsx';
+import ChatWidget from '../components/ChatWidget.jsx';
 
 /** Today in the browser's time zone as yyyy-MM-dd (the value format of <input type="date">). */
 const today = () => new Date().toLocaleDateString('en-CA');
@@ -105,6 +106,7 @@ export default function ClientPage() {
           <ConsumptionPanel devices={devices} />
         </>
       )}
+      <ChatWidget />
     </Shell>
   );
 }

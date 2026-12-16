@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import ro.tuc.ds.monitoring.dto.MeasurementMessage;
+import ro.tuc.ds.monitoring.entity.DeviceRef;
 import ro.tuc.ds.monitoring.entity.HourlyConsumption;
 import ro.tuc.ds.monitoring.entity.Measurement;
 import ro.tuc.ds.monitoring.repository.DeviceRefRepository;
@@ -24,12 +25,14 @@ public class MeasurementService {
     private final DeviceRefRepository devices;
     private final MeasurementRepository measurements;
     private final HourlyConsumptionRepository hourly;
+    private final OverconsumptionPublisher alerts;
 
     public MeasurementService(DeviceRefRepository devices, MeasurementRepository measurements,
-                              HourlyConsumptionRepository hourly) {
+                              HourlyConsumptionRepository hourly, OverconsumptionPublisher alerts) {
         this.devices = devices;
         this.measurements = measurements;
         this.hourly = hourly;
+        this.alerts = alerts;
     }
 
     /**
@@ -50,7 +53,8 @@ public class MeasurementService {
         if (value < 0 || Double.isNaN(value) || Double.isInfinite(value)) {
             throw new IllegalArgumentException("measurement_value must be a non-negative number");
         }
-        if (!devices.existsById(deviceId)) {
+        DeviceRef device = devices.findById(deviceId).orElse(null);
+        if (device == null) {
             LOGGER.warn("[data] unknown device {} - reading dropped (create the device first)", deviceId);
             return;
         }
@@ -63,8 +67,17 @@ public class MeasurementService {
         Instant hourStart = at.truncatedTo(ChronoUnit.HOURS);
         HourlyConsumption h = hourly.findByDeviceIdAndHourStart(deviceId, hourStart)
                 .orElseGet(() -> new HourlyConsumption(deviceId, hourStart, 0));
-        h.setTotalKwh(h.getTotalKwh() + value);
+        double before = h.getTotalKwh();
+        h.setTotalKwh(before + value);
         hourly.save(h);
         LOGGER.info("[data] device {} hour {} total = {} kWh", deviceId, hourStart, String.format("%.4f", h.getTotalKwh()));
+
+        // Overconsumption: the hourly total just crossed the device maximum. Alerting only on the crossing (not on
+        // every later reading of the same hour) gives one notification per device and hour. All readings of a device
+        // go to the same replica (consistent hashing), so this check never races with another replica.
+        double max = device.getMaxConsumption();
+        if (max > 0 && before <= max && h.getTotalKwh() > max) {
+            alerts.publish(device, hourStart, h.getTotalKwh());
+        }
     }
 }

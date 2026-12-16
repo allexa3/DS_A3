@@ -21,7 +21,7 @@ echo "== admin creates a device";           D=$(curl -s -X POST $BASE/api/device
 echo "== admin assigns device -> user";     curl -s -X PUT $BASE/api/devices/$D/user -H "$J" -H "$A" -d "{\"userId\":\"$U\"}"; echo
 echo "== Assignment 2: the new device reached the Monitoring service through the synchronization queue"
 sleep 3
-echo "== device-measurements: publish one reading through the Data Collection Broker (management API)"
+echo "== device-measurements: publish one reading through the Data Collection Broker (management API); the Load Balancing Service routes it to a Monitoring replica's ingest queue"
 DATA_MQ_USER_=${DATA_MQ_USER:-simulator}; DATA_MQ_PASS_=${DATA_MQ_PASSWORD:?set DATA_MQ_PASSWORD to the value from .env}
 NOW=$(date -u +%Y-%m-%dT%H:00:00Z); TODAY=$(date -u +%Y-%m-%d)
 BODY=$(python3 - "$NOW" "$D" <<'PYEOF'

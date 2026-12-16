@@ -8,6 +8,7 @@ import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFacto
 import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitAdmin;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -17,7 +18,8 @@ import org.springframework.context.annotation.Primary;
 /**
  * The Monitoring service talks to TWO different brokers (see the conceptual diagram of the assignment):
  * <ul>
- *   <li><b>Data Collection Broker</b> - queue {@code device-measurements}, point-to-point, written by the simulator.</li>
+ *   <li><b>Data Collection Broker</b> - this replica's own ingest queue {@code ingest.queue.<slot>}, written by the
+ *       Load Balancing Service (which is the only consumer of the simulator queue {@code device-measurements}).</li>
  *   <li><b>Synchronization Broker</b> - topic exchange {@code sync.events}; this service owns the queue
  *       {@code sync.monitoring-service.devices} bound with {@code device.*} (publish/subscribe: every service gets its own copy).</li>
  * </ul>
@@ -59,6 +61,12 @@ public class RabbitConfig {
         return new RabbitAdmin(cf);
     }
 
+    /** Template used to publish overconsumption notifications on the Synchronization Broker. */
+    @Bean
+    public RabbitTemplate syncRabbitTemplate(@Qualifier("syncConnectionFactory") ConnectionFactory cf) {
+        return new RabbitTemplate(cf);
+    }
+
     @Bean
     public RabbitAdmin syncAdmin(@Qualifier("syncConnectionFactory") ConnectionFactory cf) {
         return new RabbitAdmin(cf);
@@ -68,7 +76,7 @@ public class RabbitConfig {
     @Bean
     public Queue measurementsQueue(@Value("${app.rabbit.data.queue}") String name,
                                    @Qualifier("dataAdmin") RabbitAdmin dataAdmin) {
-        Queue queue = new Queue(name, true);          // durable: measurements survive a broker restart
+        Queue queue = new Queue(name, true);          // durable: readings survive a broker restart (declared by the LB too)
         queue.setAdminsThatShouldDeclare(dataAdmin);
         return queue;
     }
